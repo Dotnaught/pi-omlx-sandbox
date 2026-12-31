@@ -8,6 +8,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -15,7 +16,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const SHARED_SETTINGS = ["theme", "defaultThinkingLevel", "modelThinkingLevels", "compaction"];
@@ -29,8 +30,26 @@ const TRUSTEDROUTER_ORIGIN = "https://api.trustedrouter.com";
 // omlx and trustedrouter ship in the image. sandbox-guard blocks Pi's tools unless
 // pi-sandbox is running, and in here the container is the sandbox.
 const SKIPPED_EXTENSIONS = new Set(["omlx", "trustedrouter", "sandbox-guard"]);
-const PRIVATE_FILE =
-  /^(\.DS_Store|\.claude|\.git|\.env.*|\.npmrc|auth\.json|.*\.(env|bak|pem|key))$/;
+const PRIVATE_FILES = [
+  /^(\.DS_Store|\.claude|\.git)$/,
+  /^(\.env.*|\.npmrc|\.netrc|id_(rsa|dsa|ecdsa|ed25519))$/i,
+  /^(auth|credentials?|secrets?|tokens?)\.json$/i,
+  /\.(env|bak|pem|key|p12|pfx)$/i,
+];
+
+// What the last apply shared, so that anything since removed on the host can be undone.
+const STATE_FILE = "host-config-state.json";
+const IMAGE_INSTRUCTIONS = "CLAUDE.md.image";
+
+const SWAP_ATTEMPTS = 50;
+
+/** Drops the BOM, `//` comments and trailing commas that Pi accepts in models.json. */
+function toStrictJson(text) {
+  return text
+    .replace(/^\uFEFF/, "")
+    .replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, (match) => (match[0] === '"' ? match : ""))
+    .replace(/"(?:\\.|[^"\\])*"|,(\s*[}\]])/g, (match, tail) => tail ?? match);
+}
 
 function readObject(path) {
   if (!existsSync(path)) {
@@ -38,7 +57,7 @@ function readObject(path) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    parsed = JSON.parse(toStrictJson(readFileSync(path, "utf8")));
   } catch (err) {
     throw new Error(`${path} is not valid JSON (${err.message})`, { cause: err });
   }
@@ -66,7 +85,7 @@ function isShareableProvider(name, provider) {
   return (
     name !== "omlx" &&
     name !== "trustedrouter" &&
-    provider.apiKey === TRUSTEDROUTER_KEY_REF &&
+    provider?.apiKey === TRUSTEDROUTER_KEY_REF &&
     URL.canParse(provider.baseUrl) &&
     new URL(provider.baseUrl).origin === TRUSTEDROUTER_ORIGIN
   );
@@ -94,7 +113,7 @@ function copyExtensions(source, target) {
   }
   const root = realpathSync(source);
   const isShareable = (path) => {
-    if (PRIVATE_FILE.test(basename(path))) {
+    if (PRIVATE_FILES.some((pattern) => pattern.test(basename(path)))) {
       return false;
     }
     if (!lstatSync(path).isSymbolicLink()) {
@@ -123,33 +142,80 @@ function writeJson(path, value) {
   writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
 }
 
+// Another pi-sbx may be swapping its own copy in at the same moment. Whichever finishes
+// last wins; both are complete copies of the same source.
+function swapIn(next, current, discard) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      renameSync(current, join(discard, `replaced-${attempt}`));
+    } catch (err) {
+      if (err.code !== "ENOENT") {
+        throw err;
+      }
+    }
+    try {
+      renameSync(next, current);
+      return;
+    } catch (err) {
+      if (!["ENOTEMPTY", "EEXIST"].includes(err.code) || attempt === SWAP_ATTEMPTS) {
+        throw err;
+      }
+    }
+  }
+}
+
 /**
  * Writes the shareable part of a Pi config directory to outDir.
  *
  * outDir itself is kept, because running sandboxes have it mounted; its contents are
- * replaced, so anything removed on the host disappears from the copy too.
+ * replaced only once the new copy is complete, so a failure leaves the last one usable.
  */
 export function exportHostConfig(agentDir, outDir) {
   const settings = pick(readObject(join(agentDir, "settings.json")), SHARED_SETTINGS);
   const providers = shareableProviders(readObject(join(agentDir, "models.json")).providers);
+  const instructions = join(agentDir, "CLAUDE.md");
 
   mkdirSync(outDir, { recursive: true });
   chmodSync(outDir, 0o700);
-  const extensions = join(outDir, "extensions");
-  const next = `${extensions}.next`;
-  rmSync(next, { recursive: true, force: true });
-  copyExtensions(join(agentDir, "extensions"), next);
-  rmSync(extensions, { recursive: true, force: true });
-  renameSync(next, extensions);
-
-  writeJson(join(outDir, "settings.json"), settings);
-  writeJson(join(outDir, "models.json"), { providers });
-  const instructions = join(agentDir, "CLAUDE.md");
-  if (existsSync(instructions)) {
-    copyFileSync(instructions, join(outDir, "CLAUDE.md"));
-  } else {
-    rmSync(join(outDir, "CLAUDE.md"), { force: true });
+  const staging = mkdtempSync(join(dirname(outDir), ".staging-"));
+  try {
+    copyExtensions(join(agentDir, "extensions"), join(staging, "extensions"));
+    writeJson(join(staging, "settings.json"), settings);
+    writeJson(join(staging, "models.json"), { providers });
+    const files = ["settings.json", "models.json"];
+    if (existsSync(instructions)) {
+      copyFileSync(instructions, join(staging, "CLAUDE.md"));
+      files.push("CLAUDE.md");
+    } else {
+      rmSync(join(outDir, "CLAUDE.md"), { force: true });
+    }
+    swapIn(join(staging, "extensions"), join(outDir, "extensions"), staging);
+    for (const file of files) {
+      renameSync(join(staging, file), join(outDir, file));
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
+}
+
+function applyInstructions(hostDir, configDir, wasShared) {
+  const shared = join(hostDir, "CLAUDE.md");
+  const active = join(configDir, "CLAUDE.md");
+  const image = join(configDir, IMAGE_INSTRUCTIONS);
+  if (existsSync(shared)) {
+    if (!wasShared && existsSync(active)) {
+      renameSync(active, image);
+    }
+    copyFileSync(shared, active);
+    return true;
+  }
+  if (wasShared) {
+    rmSync(active, { force: true });
+    if (existsSync(image)) {
+      renameSync(image, active);
+    }
+  }
+  return false;
 }
 
 /** Merges a mounted host config into Pi's config directory; without one, does nothing. */
@@ -157,26 +223,34 @@ export function applyHostConfig(hostDir, configDir) {
   if (!existsSync(join(hostDir, "settings.json"))) {
     return;
   }
-  mkdirSync(configDir, { recursive: true });
+  // Everything is read before anything is written, so a broken copy changes nothing.
+  const shared = readObject(join(hostDir, "settings.json"));
+  const providers = hostProviders(hostDir);
   const settingsPath = join(configDir, "settings.json");
+  const modelsPath = join(configDir, "models.json");
+  const statePath = join(configDir, STATE_FILE);
+  const state = readSettings(statePath);
   const settings = readSettings(settingsPath);
+  const { omlx } = readSettings(modelsPath).providers ?? {};
+
+  for (const key of Array.isArray(state.settings) ? state.settings : []) {
+    delete settings[key];
+  }
   const own = Array.isArray(settings.extensions) ? settings.extensions : [];
+
+  mkdirSync(configDir, { recursive: true });
+  const instructions = applyInstructions(hostDir, configDir, state.instructions === true);
+  writeJson(statePath, { settings: Object.keys(shared), instructions });
   writeJson(settingsPath, {
     ...settings,
-    ...readObject(join(hostDir, "settings.json")),
+    ...shared,
     extensions: [...new Set([...own, join(hostDir, "extensions")])],
   });
 
   // A hosted session never reaches the oMLX step that rewrites models.json, so the
   // shared providers are written here and carried over there.
-  const modelsPath = join(configDir, "models.json");
-  const { omlx } = readSettings(modelsPath).providers ?? {};
-  writeJson(modelsPath, { providers: { ...hostProviders(hostDir), ...(omlx ? { omlx } : {}) } });
+  writeJson(modelsPath, { providers: { ...providers, ...(omlx ? { omlx } : {}) } });
   chmodSync(modelsPath, 0o600);
-
-  if (existsSync(join(hostDir, "CLAUDE.md"))) {
-    copyFileSync(join(hostDir, "CLAUDE.md"), join(configDir, "CLAUDE.md"));
-  }
 }
 
 /** Returns the providers a mounted host config adds, or none without one. */

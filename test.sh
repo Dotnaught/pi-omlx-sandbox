@@ -368,7 +368,9 @@ TR_KEY=placeholder run loaded.json 200 "" --hosted >/dev/null
 expect "adds shared models to a hosted session" '"tee-x"' "$(cat "$agent_home/models.json")"
 printf '{' >"$shared/models.json"
 result=$(run loaded.json 200)
-expect "warns about a broken shared config" "warning: starting without the shared" "$result"
+expect "warns about a broken shared config" "warning: shared host config not applied" "$result"
+expect "applies none of a broken shared config" "ok" \
+  "$([[ "$(cat "$agent_home/settings.json")" != *light* ]] && echo ok)"
 expect "still launches with a broken shared config" "exit=0" "$result"
 unset PI_HOST_CONFIG
 
@@ -476,6 +478,11 @@ printf '%s' '{"theme":"light"}' >"$host_home/.pi/agent/settings.json"
 SBX_EXISTING="$app_name" wrap "$app" >/dev/null
 expect "re-attaching refreshes the copy" "light" "$(cat "$host_copy/settings.json")"
 printf '{' >"$host_home/.pi/agent/settings.json"
+reattached=$(SBX_EXISTING="$app_name" wrap "$app")
+expect "re-attaching survives an unreadable host config" \
+  "SBX: run --name $app_name -- <END>" "$reattached"
+expect "says the copy was not refreshed" "warning: host config not refreshed" "$reattached"
+expect "keeps the last good copy" "light" "$(cat "$host_copy/settings.json")"
 broken=$(wrap "$app" --host-config)
 expect "reports an unreadable host config" "not valid JSON" "$broken"
 expect "does not create a sandbox from an unreadable host config" "ok" \

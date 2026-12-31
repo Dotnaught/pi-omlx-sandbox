@@ -60,9 +60,11 @@ sandbox_name() {
 # Copies the shareable part of the host's Pi config to host_config_dir. Only that
 # filtered copy is ever mounted: ~/.pi/agent also holds sessions and credentials.
 export_host_config() {
-  command -v node >/dev/null || die "--host-config needs node on the host" "install Node.js"
-  node "$kit_dir/host-config.mjs" export "$host_agent_dir" "$host_config_dir" ||
-    die "could not copy the Pi config from $host_agent_dir" "fix the error above and run again"
+  if ! command -v node >/dev/null; then
+    echo "error: sharing the host config needs Node.js on the host" >&2
+    return 1
+  fi
+  node "$kit_dir/host-config.mjs" export "$host_agent_dir" "$host_config_dir"
 }
 
 kit_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
@@ -132,7 +134,10 @@ if grep -Fxq "$name" <<<"$existing"; then
       "sbx rm $name, then run pi-sbx again (session history is kept)"
   fi
   # The copy exists once any sandbox was created with --host-config, and is shared.
-  [[ -d "$host_config_dir" ]] && export_host_config
+  # This one may not use it, so a failed refresh must not keep it from opening.
+  if [[ -d "$host_config_dir" ]] && ! export_host_config; then
+    echo "warning: host config not refreshed; sandboxes sharing it keep the last copy" >&2
+  fi
   exec sbx run --name "$name" -- ${pi_args[@]+"${pi_args[@]}"}
 fi
 
@@ -142,7 +147,8 @@ create=(sbx run --name "$name")
 create+=("$kit_dir" "$project")
 [[ ${#paths[@]} -gt 1 ]] && create+=("${paths[@]:1}")
 if $host_config; then
-  export_host_config
+  export_host_config ||
+    die "could not copy the Pi config from $host_agent_dir" "fix the error above and run again"
   create+=("$host_config_dir:/home/agent/.pi/host-config:ro")
 fi
 

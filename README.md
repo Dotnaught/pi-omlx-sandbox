@@ -212,16 +212,17 @@ mounts that copy read-only. It needs Node.js on the host. The copy holds:
 
 | Shared | Details |
 |---|---|
-| Extensions | Everything in `extensions/` except `omlx` and `trustedrouter`, which the image already has, and `sandbox-guard`, which needs `pi-sandbox`. Credential files (`auth.json`, `.env*`, `*.key`, `*.pem`, `.npmrc`) and links to outside the folder are left out |
+| Extensions | Everything in `extensions/` except `omlx` and `trustedrouter`, which the image already has, and `sandbox-guard`, which needs `pi-sandbox`. Files with common credential names (such as `auth.json`, `credentials.json`, `.env*`, `*.key` and `id_rsa`) and links to outside the folder are left out |
 | `CLAUDE.md` | Replaces the image's copy |
 | Settings | `theme`, `defaultThinkingLevel`, `modelThinkingLevels` and `compaction`; these override changes made inside the sandbox |
 | Models | Providers in `models.json` that use `https://api.trustedrouter.com` and give their key as `$TRUSTEDROUTER_API_KEY`, without any `headers` |
 
-Sessions, `auth.json`, backups and everything else stay on the host. Extension source is
-copied as is, so keep keys out of it.
+Sessions, `auth.json`, backups and everything else stay on the host. A name filter cannot
+recognise every credential, and extension source is copied as is, so keep keys out of
+`extensions/`.
 
-Later `pi-sbx` runs refresh the copy, so changes on the host apply the next time Pi
-starts. All sandboxes created with `--host-config` share the same copy.
+Later `pi-sbx` runs refresh the copy, so changes on the host, including removals, apply
+the next time Pi starts. If a refresh fails, `pi-sbx` warns and keeps the last copy. All sandboxes created with `--host-config` share the same copy.
 
 Pi packages (`pi install`) are not shared, and neither are programs or environment
 variables that an extension expects. `pi-start.sh` sets `PI_OMLX_SANDBOX=1`, which an

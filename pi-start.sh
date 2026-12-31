@@ -35,7 +35,7 @@ export PI_OMLX_SANDBOX=1
 # Present only in sandboxes created with pi-sbx --host-config. A broken copy must not
 # cost the session, since this script is the only way into the sandbox.
 if [[ -d "$host_config" ]] && ! node "$host_config_script" apply "$host_config" "$config_dir"; then
-  echo "warning: starting without the shared host config" >&2
+  echo "warning: shared host config not applied; using the existing one" >&2
 fi
 
 # Pi tracks upstream by updating itself at launch rather than by image rebuilds.
