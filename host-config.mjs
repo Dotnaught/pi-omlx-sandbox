@@ -251,6 +251,15 @@ export function applyHostConfig(hostDir, configDir) {
   // shared providers are written here and carried over there.
   writeJson(modelsPath, { providers: { ...providers, ...(omlx ? { omlx } : {}) } });
   chmodSync(modelsPath, 0o600);
+
+  const names = Object.keys(providers);
+  if (names.length > 0 && !process.env.TRUSTEDROUTER_API_KEY) {
+    console.error(
+      `warning: Pi will hide the shared models (${names.join(", ")}); ` +
+        "TRUSTEDROUTER_API_KEY is not set in this sandbox\n" +
+        "hint: store it with sbx secret set-custom (README step 5), then recreate the sandbox",
+    );
+  }
 }
 
 /** Returns the providers a mounted host config adds, or none without one. */

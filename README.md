@@ -207,6 +207,10 @@ the sandbox:
 pi-sbx --host-config ~/projects/myapp
 ```
 
+To use shared TrustedRouter models, store the key with sbx
+([step 5](#5-trustedrouter-key-optional)) before creating the sandbox. Without it, Pi
+hides those models and `pi-start.sh` prints a warning.
+
 `pi-sbx` writes a filtered copy of `~/.pi/agent` to `~/.cache/pi-sbx/host-config` and
 mounts that copy read-only. It needs Node.js on the host. The copy holds:
 

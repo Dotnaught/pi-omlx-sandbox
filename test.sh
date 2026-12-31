@@ -364,6 +364,15 @@ expect "loads shared extensions" "$shared/extensions" "$(cat "$agent_home/settin
 expect "adds shared models" '"tee-x"' "$(cat "$agent_home/models.json")"
 expect "keeps the oMLX models beside them" '"omlx"' "$(cat "$agent_home/models.json")"
 expect "uses the shared CLAUDE.md" "host rules" "$(cat "$agent_home/CLAUDE.md")"
+expect "says why shared models are missing without a key" \
+  "warning: Pi will hide the shared models (tee-x); TRUSTEDROUTER_API_KEY is not set" "$result"
+expect "says how to add the key" "hint: store it with sbx secret set-custom" "$result"
+expect "does not warn about shared models when there is a key" "ok" \
+  "$([[ "$(TR_KEY=placeholder run loaded.json 200)" != *"hide the shared"* ]] && echo ok)"
+printf '%s' '{"providers":{}}' >"$shared/models.json"
+expect "does not warn about a key when no models are shared" "ok" \
+  "$([[ "$(run loaded.json 200)" != *"hide the shared"* ]] && echo ok)"
+printf '%s' '{"providers":{"tee-x":{"models":[]}}}' >"$shared/models.json"
 TR_KEY=placeholder run loaded.json 200 "" --hosted >/dev/null
 expect "adds shared models to a hosted session" '"tee-x"' "$(cat "$agent_home/models.json")"
 printf '{' >"$shared/models.json"
