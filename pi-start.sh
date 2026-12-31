@@ -10,6 +10,8 @@ port="$OMLX_PORT"
 base_url="http://host.docker.internal:${port}"
 status_url="${base_url}/v1/models/status"
 config_dir="$HOME/.pi/agent"
+host_config="${PI_HOST_CONFIG:-$HOME/.pi/host-config}"
+host_config_script="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/host-config.mjs"
 catalog="${OMLX_CATALOG:-$config_dir/extensions/omlx/catalog.mjs}"
 
 # The sandbox's hosted model: where `--hosted` (pi-sbx -t) starts, and where a
@@ -26,6 +28,15 @@ fi
 # The oMLX extension reads this even in a hosted session, so models served by
 # an oMLX started mid-session appear the next time the model picker opens.
 export OMLX_BASE_URL="${base_url}/v1"
+
+# Lets host extensions tell that the container is already the sandbox.
+export PI_OMLX_SANDBOX=1
+
+# Present only in sandboxes created with pi-sbx --host-config. A broken copy must not
+# cost the session, since this script is the only way into the sandbox.
+if [[ -d "$host_config" ]] && ! node "$host_config_script" apply "$host_config" "$config_dir"; then
+  echo "warning: shared host config not applied; using the existing one" >&2
+fi
 
 # Pi tracks upstream by updating itself at launch rather than by image rebuilds.
 # A failed update (registry unreachable, npm error) must not cost the session,
@@ -133,14 +144,19 @@ model=$(
     CONFIG_DIR="$config_dir" \
     STATUS_FILE="$response" \
     CATALOG_PATH="$catalog" \
+    HOST_CONFIG="$host_config" \
+    HOST_CONFIG_SCRIPT="$host_config_script" \
     BASE_URL="${base_url}/v1" \
     node --input-type=module -e '
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const { chatModels, toProviderModels, selectModel } = await import(
   pathToFileURL(process.env.CATALOG_PATH).href
+);
+const { hostProviders, readSettings } = await import(
+  pathToFileURL(process.env.HOST_CONFIG_SCRIPT).href
 );
 
 const raw = readFileSync(process.env.STATUS_FILE, "utf8");
@@ -163,11 +179,19 @@ try {
   process.exit(1);
 }
 
+let shared = {};
+try {
+  shared = hostProviders(process.env.HOST_CONFIG);
+} catch (err) {
+  console.error(`warning: ignoring shared models; ${err.message}`);
+}
+
 const modelsPath = join(process.env.CONFIG_DIR, "models.json");
 writeFileSync(
   modelsPath,
   JSON.stringify({
     providers: {
+      ...shared,
       omlx: {
         baseUrl: process.env.BASE_URL,
         api: "openai-completions",
@@ -178,27 +202,6 @@ writeFileSync(
   }, null, 2) + "\n",
 );
 chmodSync(modelsPath, 0o600);
-
-// An unusable settings file is reset rather than fatal. This script is the
-// container entrypoint, so aborting would exit the sandbox with no shell left
-// to repair the file from. Pi does the same on load.
-function readSettings(path) {
-  if (!existsSync(path)) {
-    return {};
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
-  } catch (err) {
-    console.error(`warning: resetting ${path}; it is not valid JSON (${err.message})`);
-    return {};
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    console.error(`warning: resetting ${path}; expected a JSON object`);
-    return {};
-  }
-  return parsed;
-}
 
 // Pi keeps defaultThinkingLevel, theme, extensions, compaction and packages in
 // this same file, so the provider pin is merged in rather than replacing it.

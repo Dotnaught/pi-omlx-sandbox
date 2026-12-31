@@ -20,6 +20,7 @@ if [[ "${1:-}" == "update" ]]; then
 fi
 echo "PI_ARGS: $*"
 echo "PI_ENV: OMLX_BASE_URL=${OMLX_BASE_URL:-unset}"
+echo "PI_SANDBOX: ${PI_OMLX_SANDBOX:-unset}"
 EOF
 
 cat >"$work/bin/curl" <<'EOF'
@@ -43,6 +44,10 @@ exit 0
 EOF
 
 chmod +x "$work/bin/pi" "$work/bin/curl"
+
+# Version managers put a shim on PATH that looks up its runtime under $HOME, which
+# these tests replace.
+ln -s "$(node -p process.execPath)" "$work/bin/node"
 
 fixture() { printf '%s' "$2" >"$work/$1"; }
 
@@ -343,6 +348,41 @@ for bad in 'not json' '"a string"' '[1,2]' 'null'; do
     '"defaultProvider": "omlx"' "$(cat "$work/home/.pi/agent/settings.json")"
 done
 
+# A copy made by pi-sbx --host-config, as pi-start.sh finds it mounted.
+shared="$work/shared"
+mkdir -p "$shared/extensions"
+printf '%s' '{"theme":"light"}' >"$shared/settings.json"
+printf '%s' '{"providers":{"tee-x":{"models":[]}}}' >"$shared/models.json"
+printf '%s' 'host rules' >"$shared/CLAUDE.md"
+agent_home="$work/home/.pi/agent"
+export PI_HOST_CONFIG="$shared"
+result=$(run loaded.json 200)
+expect "launches with a shared host config" "PI_ARGS: --model omlx/Qwen3.6-35B" "$result"
+expect "tells extensions they run in the sandbox" "PI_SANDBOX: 1" "$result"
+expect "applies shared settings" '"theme": "light"' "$(cat "$agent_home/settings.json")"
+expect "loads shared extensions" "$shared/extensions" "$(cat "$agent_home/settings.json")"
+expect "adds shared models" '"tee-x"' "$(cat "$agent_home/models.json")"
+expect "keeps the oMLX models beside them" '"omlx"' "$(cat "$agent_home/models.json")"
+expect "uses the shared CLAUDE.md" "host rules" "$(cat "$agent_home/CLAUDE.md")"
+expect "says why shared models are missing without a key" \
+  "warning: Pi will hide the shared models (tee-x); TRUSTEDROUTER_API_KEY is not set" "$result"
+expect "says how to add the key" "hint: store it with sbx secret set-custom" "$result"
+expect "does not warn about shared models when there is a key" "ok" \
+  "$([[ "$(TR_KEY=placeholder run loaded.json 200)" != *"hide the shared"* ]] && echo ok)"
+printf '%s' '{"providers":{}}' >"$shared/models.json"
+expect "does not warn about a key when no models are shared" "ok" \
+  "$([[ "$(run loaded.json 200)" != *"hide the shared"* ]] && echo ok)"
+printf '%s' '{"providers":{"tee-x":{"models":[]}}}' >"$shared/models.json"
+TR_KEY=placeholder run loaded.json 200 "" --hosted >/dev/null
+expect "adds shared models to a hosted session" '"tee-x"' "$(cat "$agent_home/models.json")"
+printf '{' >"$shared/models.json"
+result=$(run loaded.json 200)
+expect "warns about a broken shared config" "warning: shared host config not applied" "$result"
+expect "applies none of a broken shared config" "ok" \
+  "$([[ "$(cat "$agent_home/settings.json")" != *light* ]] && echo ok)"
+expect "still launches with a broken shared config" "exit=0" "$result"
+unset PI_HOST_CONFIG
+
 # pi-sbx runs against an sbx stub that lists SBX_EXISTING as its sandboxes and
 # echoes every other call, framed so a trailing extra argument fails a match.
 # /bin/bash is used on purpose: macOS ships bash 3.2, where an empty array
@@ -361,11 +401,19 @@ printf ' %s' "$@"
 printf ' <END>\n'
 EOF
 chmod +x "$work/sbxbin/sbx"
+ln -s "$work/bin/node" "$work/sbxbin/node"
+
+# A stand-in home, so the tests never read or copy the real Pi config.
+host_home="$work/host"
+mkdir -p "$host_home/.pi/agent/extensions"
+printf '%s' '{"theme":"dark"}' >"$host_home/.pi/agent/settings.json"
+printf 'secret' >"$host_home/.pi/agent/auth.json"
 
 wrap() { # cwd [pi-sbx args...]; prints output then "exit=N"
   local dir="$1" output status
   shift
-  output=$(cd "$dir" && PATH="$work/sbxbin:$PATH" /bin/bash "$script_dir/pi-sbx" "$@" 2>&1) &&
+  output=$(cd "$dir" && env -u PI_CODING_AGENT_DIR -u XDG_CACHE_HOME HOME="$host_home" \
+    PATH="$work/sbxbin:$PATH" /bin/bash "$script_dir/pi-sbx" "$@" 2>&1) &&
     status=0 || status=$?
   printf '%s\nexit=%s' "$output" "$status"
 }
@@ -423,6 +471,31 @@ expect "-H rejects a missing value" "error: -H needs a TrustedRouter model ID" \
   "$(wrap "$app" -H)"
 expect "refuses a hosted model for an existing sandbox" "only when creating it" \
   "$(SBX_EXISTING="$app_name" wrap "$app" -H trustedrouter/z-ai/glm-5.3)"
+host_copy="$host_home/.cache/pi-sbx/host-config"
+expect "shares nothing from the host config by default" "ok" \
+  "$([[ "$created" != *host-config* && ! -e "$host_copy" ]] && echo ok)"
+SBX_EXISTING="$app_name" wrap "$app" >/dev/null
+expect "re-attaching does not start sharing" "ok" "$([[ ! -e "$host_copy" ]] && echo ok)"
+# Matching the whole call proves the filtered copy is mounted and ~/.pi/agent is not.
+expect "--host-config mounts only the filtered copy, read-only" \
+  "$kit_real $app_real /tmp:ro $host_copy:/home/agent/.pi/host-config:ro -- <END>" \
+  "$(wrap / --host-config "$app" /tmp:ro)"
+expect "the copy leaves credentials behind" "ok" "$([[ ! -e "$host_copy/auth.json" ]] && echo ok)"
+expect "refuses --host-config for an existing sandbox" "only when creating it" \
+  "$(SBX_EXISTING="$app_name" wrap "$app" --host-config)"
+printf '%s' '{"theme":"light"}' >"$host_home/.pi/agent/settings.json"
+SBX_EXISTING="$app_name" wrap "$app" >/dev/null
+expect "re-attaching refreshes the copy" "light" "$(cat "$host_copy/settings.json")"
+printf '{' >"$host_home/.pi/agent/settings.json"
+reattached=$(SBX_EXISTING="$app_name" wrap "$app")
+expect "re-attaching survives an unreadable host config" \
+  "SBX: run --name $app_name -- <END>" "$reattached"
+expect "says the copy was not refreshed" "warning: host config not refreshed" "$reattached"
+expect "keeps the last good copy" "light" "$(cat "$host_copy/settings.json")"
+broken=$(wrap "$app" --host-config)
+expect "reports an unreadable host config" "not valid JSON" "$broken"
+expect "does not create a sandbox from an unreadable host config" "ok" \
+  "$([[ "$broken" != *"SBX: run"* && "$broken" == *"exit=1" ]] && echo ok)"
 expect "rejects unknown options" "error: unknown option: --bogus" "$(wrap "$app" --bogus)"
 listing_failed=$(SBX_LS_FAIL=1 wrap "$app")
 expect "fails fast when sandboxes cannot be listed" "error: could not list sandboxes" \
@@ -546,4 +619,4 @@ echo "passed: $pass  failed: $fail"
 echo
 echo "--- extension ---"
 node --test "$script_dir/test-extension.mjs" "$script_dir/test-trustedrouter.mjs" \
-  "$script_dir/test-trustedrouter-privacy.mjs"
+  "$script_dir/test-trustedrouter-privacy.mjs" "$script_dir/test-host-config.mjs"
