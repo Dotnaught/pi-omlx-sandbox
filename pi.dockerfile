@@ -11,6 +11,7 @@ RUN apt-get update && \
     ln -s /usr/bin/fdfind /usr/local/bin/fd && \
     rm -rf /var/lib/apt/lists/*
 COPY pi-start.sh /usr/local/bin/pi-start.sh
+COPY host-config.mjs /usr/local/bin/host-config.mjs
 RUN chmod +x /usr/local/bin/pi-start.sh
 COPY --chown=agent:agent extensions/ /home/agent/.pi/agent/extensions/
 COPY --chown=agent:agent CLAUDE.md /home/agent/.pi/agent/CLAUDE.md

@@ -5,7 +5,8 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: pi-sbx [-m MODEL] [-H MODEL] [-t] [PROJECT_DIR [EXTRA_MOUNT...]] [-- PI_ARGS...]
+usage: pi-sbx [-m MODEL] [-H MODEL] [-t] [--host-config]
+              [PROJECT_DIR [EXTRA_MOUNT...]] [-- PI_ARGS...]
 
 Runs Pi on PROJECT_DIR (default: the current directory) in a sandbox of its own.
 The first run creates the sandbox; later runs re-attach to it.
@@ -16,6 +17,10 @@ The first run creates the sandbox; later runs re-attach to it.
                trustedrouter/confidential)
   -t           start this session on the sandbox's TrustedRouter model and
                skip oMLX; for another one, pass -- --model trustedrouter/<id>
+  --host-config
+               share extensions, CLAUDE.md and some settings from ~/.pi/agent
+               with the sandbox, read-only (only when creating; refreshed on
+               every later run)
   EXTRA_MOUNT  further host paths to mount, PATH[:ro] (only when creating)
   PI_ARGS      passed to Pi, e.g. -- --continue or -- --resume
 
@@ -52,10 +57,21 @@ sandbox_name() {
   echo "pi-${slug:-project}-${hash}"
 }
 
+# Copies the shareable part of the host's Pi config to host_config_dir. Only that
+# filtered copy is ever mounted: ~/.pi/agent also holds sessions and credentials.
+export_host_config() {
+  command -v node >/dev/null || die "--host-config needs node on the host" "install Node.js"
+  node "$kit_dir/host-config.mjs" export "$host_agent_dir" "$host_config_dir" ||
+    die "could not copy the Pi config from $host_agent_dir" "fix the error above and run again"
+}
+
 kit_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+host_agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+host_config_dir="${XDG_CACHE_HOME:-$HOME/.cache}/pi-sbx/host-config"
 model=""
 hosted_model=""
 hosted=false
+host_config=false
 paths=()
 pi_args=()
 
@@ -79,6 +95,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   -t)
     hosted=true
+    shift
+    ;;
+  --host-config)
+    host_config=true
     shift
     ;;
   --)
@@ -107,10 +127,12 @@ name=$(sandbox_name "$project")
 existing=$(sbx ls -q) || die "could not list sandboxes" "check the daemon with: sbx daemon status"
 
 if grep -Fxq "$name" <<<"$existing"; then
-  if [[ -n "$model" || -n "$hosted_model" || ${#paths[@]} -gt 1 ]]; then
-    die "sandbox $name already exists; -m, -H and extra mounts apply only when creating it" \
+  if [[ -n "$model" || -n "$hosted_model" || ${#paths[@]} -gt 1 ]] || $host_config; then
+    die "sandbox $name exists; -m, -H, --host-config and mounts apply only when creating it" \
       "sbx rm $name, then run pi-sbx again (session history is kept)"
   fi
+  # The copy exists once any sandbox was created with --host-config, and is shared.
+  [[ -d "$host_config_dir" ]] && export_host_config
   exec sbx run --name "$name" -- ${pi_args[@]+"${pi_args[@]}"}
 fi
 
@@ -119,6 +141,10 @@ create=(sbx run --name "$name")
 [[ -n "$hosted_model" ]] && create+=(--kit-arg "hosted_model=$hosted_model")
 create+=("$kit_dir" "$project")
 [[ ${#paths[@]} -gt 1 ]] && create+=("${paths[@]:1}")
+if $host_config; then
+  export_host_config
+  create+=("$host_config_dir:/home/agent/.pi/host-config:ro")
+fi
 
 echo "pi-sbx: creating sandbox $name for $project" >&2
 exec "${create[@]}" -- ${pi_args[@]+"${pi_args[@]}"}

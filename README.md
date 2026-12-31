@@ -115,7 +115,7 @@ installed.
 ./test.sh
 ```
 
-Covers `pi-start.sh` model selection, self-update and error paths against fixture payloads with `curl` and `pi` stubbed out, `pi-sbx` against a stubbed `sbx`, then `pi.yaml`, then both extensions' catalog and refresh behaviour with `fetch` stubbed out. Needs neither Docker, a running oMLX, nor network access for the first and last parts.
+Covers `pi-start.sh` model selection, self-update and error paths against fixture payloads with `curl` and `pi` stubbed out, `pi-sbx` against a stubbed `sbx`, then `pi.yaml`, then both extensions' catalog and refresh behaviour with `fetch` stubbed out, and what `--host-config` shares. Needs neither Docker, a running oMLX, nor network access for the first and last parts.
 
 The `pi.yaml` checks build the kit and assert on `sbx kit inspect --json`, because a descriptor can be well-formed and still resolve to the wrong policy. They are skipped when `sbx` is not on `PATH`, and building the kit needs Docker Desktop and the sbx daemon running.
 
@@ -200,24 +200,34 @@ removing the sandbox and creating it again.
 
 ### Using your host Pi config
 
-To load extensions from your Mac's Pi config, mount it read-only when creating the
-sandbox:
+To use one Pi setup on your Mac and in the sandbox, add `--host-config` when creating
+the sandbox:
 
 ```sh
-pi-sbx ~/projects/myapp ~/.pi/agent:ro
+pi-sbx --host-config ~/projects/myapp
 ```
 
-sbx mounts it at its literal host path (`/Users/<username>/.pi/agent`), not at the
-container user's home, so add that absolute path to `~/.pi/agent/settings.json` on
-your Mac for Pi to discover extensions from it:
+`pi-sbx` writes a filtered copy of `~/.pi/agent` to `~/.cache/pi-sbx/host-config` and
+mounts that copy read-only. It needs Node.js on the host. The copy holds:
 
-```json
-{
-  "extensions": [
-    "/Users/<username>/.pi/agent/extensions"
-  ]
-}
-```
+| Shared | Details |
+|---|---|
+| Extensions | Everything in `extensions/` except `omlx` and `trustedrouter`, which the image already has, and `sandbox-guard`, which needs `pi-sandbox`. Credential files (`auth.json`, `.env*`, `*.key`, `*.pem`, `.npmrc`) and links to outside the folder are left out |
+| `CLAUDE.md` | Replaces the image's copy |
+| Settings | `theme`, `defaultThinkingLevel`, `modelThinkingLevels` and `compaction`; these override changes made inside the sandbox |
+| Models | Providers in `models.json` that use `https://api.trustedrouter.com` and give their key as `$TRUSTEDROUTER_API_KEY`, without any `headers` |
+
+Sessions, `auth.json`, backups and everything else stay on the host. Extension source is
+copied as is, so keep keys out of it.
+
+Later `pi-sbx` runs refresh the copy, so changes on the host apply the next time Pi
+starts. All sandboxes created with `--host-config` share the same copy.
+
+Pi packages (`pi install`) are not shared, and neither are programs or environment
+variables that an extension expects. `pi-start.sh` sets `PI_OMLX_SANDBOX=1`, which an
+extension can check to tell that it is running in the sandbox.
+
+Do not mount `~/.pi/agent` itself: it holds your session history and may hold keys.
 
 Skills come from the sbx skills store instead (see [Adding skills](#adding-skills)).
 
@@ -453,7 +463,7 @@ from.
 
 | Dimension | Protection | Notes |
 |---|---|---|
-| Host filesystem | Strong | Only the paths passed to `sbx run`, plus the read-only skills store |
+| Host filesystem | Strong | Only the paths passed to `sbx run`, plus the read-only skills store and, with `--host-config`, a filtered copy of your Pi config |
 | Local network | Minimal | Open policy; Pi can reach any port on the host via `host.docker.internal` |
 | Internet | Minimal | Open policy; Pi can reach any domain |
 | Credentials | Proxy-managed | Tokens injected by proxy, never exposed in container env; TrustedRouter's env var holds only a placeholder |
@@ -501,6 +511,7 @@ The mount is on by default. `sbx run --skills=off` starts a sandbox without it.
 - `fd` (pre-installed so Pi doesn't download it at runtime)
 - `uv` and `ruff` (Python toolchain), pinned by `UV_VERSION` and `RUFF_VERSION` in `pi.dockerfile`
 - `pi-start.sh` — entrypoint that writes Pi's provider config, updates Pi, and launches the agent
+- `host-config.mjs` — applies the host Pi config shared with `pi-sbx --host-config`
 - `extensions/omlx/` — the oMLX provider extension, copied to `~/.pi/agent/extensions/`
 - `extensions/trustedrouter/` — the TrustedRouter provider extension, copied alongside it
 - `CLAUDE.md` — global instructions copied to `~/.pi/agent/CLAUDE.md`
