@@ -23,8 +23,8 @@ USER agent
 RUN node --version && \
     npm install -g @earendil-works/pi-coding-agent && \
     pi --version
-ARG UV_VERSION=0.13.9
-ARG RUFF_VERSION=0.17.6
+ARG UV_VERSION=0.14.0
+ARG RUFF_VERSION=0.17.8
 RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh && \
     ~/.local/bin/uv tool install "ruff==${RUFF_VERSION}"
 
